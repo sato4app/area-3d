@@ -9,6 +9,8 @@ function load(key) {
 function save(key, value) {
   try { localStorage.setItem(key, value); } catch { /* 保存できなくても動作に支障なし */ }
 }
+// ほかの設定（3Dの点・線の大きさなど）の保存にも使う
+export { load as loadSetting, save as saveSetting };
 
 /**
  * フローティングのパネル群（縦に積んだ複数パネル）：どのパネルの見出しをドラッグしてもまとめて移動

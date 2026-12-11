@@ -8,8 +8,10 @@ import { SideMoveButtons } from './SideMoveButtons.js';
 import { metersPerDegLat, metersPerDegLon } from './geo.js';
 import { buildTerrain } from './TerrainBuilder.js';
 import { GeoJsonLayers } from './GeoJsonLayers.js';
-import { drawGeoJsonCanvas, collectPoints, pointRadiusMeters } from './GeoJsonDrape.js';
-import { setupDraggable, setupCollapsible, setupViewSwitch, panelOverlapLeft, MAIN_PANEL_KEY } from './Layout.js';
+import { drawGeoJsonCanvas, collectPoints } from './GeoJsonDrape.js';
+import {
+  setupDraggable, setupCollapsible, setupViewSwitch, panelOverlapLeft, MAIN_PANEL_KEY, loadSetting, saveSetting,
+} from './Layout.js';
 import { setupAbout } from './About.js';
 import { registerServiceWorker } from './pwa.js';
 
@@ -72,6 +74,8 @@ const els = {
   sizeSlider: $('sizeSlider'),
   sizeOut: $('sizeOut'),
   geojsonInput: $('geojsonInput'),
+  markerScale: $('markerScale'),
+  markerScaleOut: $('markerScaleOut'),
   fileList: $('fileList'),
 };
 
@@ -499,17 +503,48 @@ function renderFileList() {
   }
 }
 
-/** 表示中の GeoJSON を3Dの地表に描き直す（3D表示前は何もしない） */
+/**
+ * 表示中の GeoJSON を3Dに描き直す（3D表示前は何もしない）
+ * 線・面は地表の画像に描き、点は画面上で一定の大きさの丸印にする
+ */
 function update3dGeoJson() {
   const t = viewer.terrain;
   if (!t) return;
   const visible = geojson.items.filter((i) => i.visible);
-  viewer.setGeoJsonCanvas(drawGeoJsonCanvas(t.bounds, visible, t.texSize));
+  viewer.setGeoJsonCanvas(drawGeoJsonCanvas(t.bounds, visible, t.texSize, readMarkerScale()));
+  viewer.setMarkers(collectPoints(visible));
 }
 
+// ---------- 3Dの点・線の大きさ（ファイル読み込みパネルのスライダー。次回も同じ値） ----------
+// 点（丸印）はすぐ変える。線は地表の画像を描き直すので、スライダーの動きが止まってから
+const MARKER_SCALE_KEY = 'area3d.markerScale';
+const savedMarkerScale = parseFloat(loadSetting(MARKER_SCALE_KEY));
+if (savedMarkerScale >= parseFloat(els.markerScale.min) && savedMarkerScale <= parseFloat(els.markerScale.max)) {
+  els.markerScale.value = savedMarkerScale;
+}
+showMarkerScale();
+viewer.setMarkerScale(readMarkerScale());
+
+function readMarkerScale() {
+  return parseFloat(els.markerScale.value);
+}
+
+function showMarkerScale() {
+  els.markerScaleOut.textContent = readMarkerScale().toFixed(1);
+}
+
+let lineRedrawTimer = null;
+els.markerScale.addEventListener('input', () => {
+  showMarkerScale();
+  viewer.setMarkerScale(readMarkerScale());
+  clearTimeout(lineRedrawTimer);
+  lineRedrawTimer = setTimeout(update3dGeoJson, 200);
+});
+els.markerScale.addEventListener('change', () => saveSetting(MARKER_SCALE_KEY, els.markerScale.value));
+
 // ---------- 3Dのマーカー（GeoJSON の点）をタップして名称を表示 ----------
-// マーカーは地表の画像に描いた丸印なので、各点の画面上の位置とタップ位置の近さで判定する
-const TAP_TOLERANCE_PX = 22; // 指で押しやすいよう、丸印が小さく見えるときもこの距離までは当たりとする
+// 各点の画面上の位置とタップ位置の近さで判定する（地形の陰に隠れて見えない点は除く）
+const TAP_TOLERANCE_PX = 22; // 指で押しやすいよう、丸印が小さいときもこの距離までは当たりとする
 const NAME_KEYS = ['name', '名称', 'title', 'タイトル', 'pointId', 'id'];
 let popupPoint = null; // ポップアップを出している点
 
@@ -527,18 +562,14 @@ els.markerPopupClose.addEventListener('click', hideMarkerPopup);
 
 /** タップ位置に一番近いマーカー（無ければ null） */
 function pickMarker(x, y) {
-  const t = viewer.terrain;
-  if (!t) return null;
-  const rMeters = pointRadiusMeters(t.width, t.height);
+  if (!viewer.terrain) return null;
+  const rPx = viewer.markerRadiusPx(); // 丸印は画面上で一定の大きさ（大きくしたときはその半径まで当たり）
   let best = null;
   for (const p of collectPoints(geojson.items.filter((i) => i.visible))) {
     const pos = viewer.surfacePoint(p.lat, p.lon);
-    if (!pos) continue;
+    if (!pos || !viewer.canSee(pos)) continue;
     const s = viewer.toScreen(pos);
     if (!s.visible) continue;
-    // 丸印の画面上の半径（近づくと大きく見えるので、その分も当たりにする）
-    const edge = viewer.toScreen(pos.clone().setX(pos.x + rMeters));
-    const rPx = Math.hypot(edge.x - s.x, edge.y - s.y);
     const d = Math.hypot(s.x - x, s.y - y);
     if (d <= Math.max(TAP_TOLERANCE_PX, rPx + 4) && (!best || d < best.d)) best = { d, p };
   }
@@ -569,9 +600,12 @@ function positionMarkerPopup() {
   const pos = viewer.surfacePoint(popupPoint.lat, popupPoint.lon);
   if (!pos) return hideMarkerPopup(); // 中心点の移動などで領域の外に出た
   const s = viewer.toScreen(pos);
-  els.markerPopup.classList.toggle('hidden', !s.visible);
+  // 丸印が地形の陰に隠れている間は吹き出しも出さない
+  els.markerPopup.classList.toggle('hidden', !s.visible || !viewer.canSee(pos));
   els.markerPopup.style.left = `${s.x}px`;
   els.markerPopup.style.top = `${s.y}px`;
+  // 吹き出しの先端が丸印の上端に来るように（丸印の大きさは「3Dの点・線の大きさ」で変わる）
+  els.markerPopup.style.setProperty('--marker-r', `${viewer.markerRadiusPx()}px`);
 }
 
 function countText({ point, line, polygon }) {

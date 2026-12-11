@@ -1,17 +1,20 @@
 // GeoJSON を3Dの地表に貼る画像（透明キャンバス）に描く
-// 線は線、面は塗りつぶした領域、点は丸印として描き、地形の起伏に沿って表示される
+// 線は線、面は塗りつぶした領域として描き、地形の起伏に沿って表示される
+// 点は地表には描かず、TerrainViewer が画面上で一定の大きさの丸印として表示する（collectPoints で集める）
 
 import { lonToPx, latToPy } from './geo.js';
-import { featureStyle } from './GeoJsonLayers.js';
+import { featureStyle, pointColor } from './GeoJsonLayers.js';
 
 /**
  * @param {{north:number, south:number, east:number, west:number}} bounds 3D表示の領域
  * @param {{data:object, color:string}[]} items 表示する GeoJSON（ファイルごと）
  * @param {number} maxSize キャンバスの長辺(px)
- * @returns {HTMLCanvasElement|null} 描くものが無ければ null
+ * @param {number} [lineScale] 線の太さの倍率（「3Dの点・線の大きさ」）
+ * @returns {HTMLCanvasElement|null} 描く線・面が無ければ null
  */
-export function drawGeoJsonCanvas(bounds, items, maxSize) {
-  if (items.length === 0) return null;
+export function drawGeoJsonCanvas(bounds, items, maxSize, lineScale = 1) {
+  const features = items.flatMap((item) => toFeatures(item.data).map((f) => ({ f, color: item.color })));
+  if (!features.some(({ f }) => hasLineOrPolygon(f.geometry))) return null;
 
   // 地表テクスチャと同じくメルカトル投影で領域ぴったりに描く（UVをそのまま使える）
   const left = lonToPx(bounds.west, 0);
@@ -27,16 +30,15 @@ export function drawGeoJsonCanvas(bounds, items, maxSize) {
   const project = ([lon, lat]) => [(lonToPx(lon, 0) - left) * sx, (latToPy(lat, 0) - top) * sy];
 
   // 2D地図の線の太さ(px)を、キャンバス長辺400pxあたりの太さとして扱う
-  // （領域全体を表示したときに2D地図と同じくらいの見た目の太さになる）
-  const scale = maxSize / 400;
+  // （領域全体を表示したときに2D地図と同じくらいの見た目の太さになる）。さらに倍率を掛ける
+  const scale = (maxSize / 400) * lineScale;
 
   const ctx = canvas.getContext('2d');
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // 面 → 線 → 点 の順に描いて、点や線が面に隠れないようにする
-  const features = items.flatMap((item) => toFeatures(item.data).map((f) => ({ f, color: item.color })));
-  for (const kind of ['polygon', 'line', 'point']) {
+  // 面 → 線 の順に描いて、線が面に隠れないようにする
+  for (const kind of ['polygon', 'line']) {
     for (const { f, color } of features) {
       drawGeometry(ctx, f.geometry, kind, featureStyle(f, color), project, scale);
     }
@@ -44,32 +46,31 @@ export function drawGeoJsonCanvas(bounds, items, maxSize) {
   return canvas;
 }
 
-// 点の丸印の半径（キャンバス長辺400pxあたりのpx。drawPoint で使う）
-const POINT_RADIUS = 5;
-
-/**
- * 3Dの地表に描いた点の丸印の、地上での半径(m)
- * キャンバスの長辺は領域の長い方の辺にあたる
- */
-export function pointRadiusMeters(width, height) {
-  return (POINT_RADIUS * Math.max(width, height)) / 400;
+/** 線・面を含むか（点だけなら地表の画像は要らない） */
+function hasLineOrPolygon(g) {
+  if (!g) return false;
+  if (g.type === 'GeometryCollection') return (g.geometries || []).some(hasLineOrPolygon);
+  return g.type !== 'Point' && g.type !== 'MultiPoint';
 }
 
 /**
- * 表示する GeoJSON の点（Point / MultiPoint）を集める（3Dでマーカーをタップしたときの判定用）
- * @param {{data:object}[]} items
- * @returns {{lon:number, lat:number, properties:object}[]}
+ * 表示する GeoJSON の点（Point / MultiPoint）を集める（3Dの丸印の表示と、タップしたときの判定用）
+ * @param {{data:object, color:string}[]} items
+ * @returns {{lon:number, lat:number, properties:object, color:string}[]} color は丸印の色（2D地図と同じ）
  */
 export function collectPoints(items) {
   const out = [];
-  const walk = (g, properties) => {
+  const walk = (g, properties, color) => {
     if (!g) return;
-    if (g.type === 'Point') out.push({ lon: g.coordinates[0], lat: g.coordinates[1], properties });
-    else if (g.type === 'MultiPoint') for (const c of g.coordinates) out.push({ lon: c[0], lat: c[1], properties });
-    else if (g.type === 'GeometryCollection') for (const child of g.geometries || []) walk(child, properties);
+    if (g.type === 'Point') out.push({ lon: g.coordinates[0], lat: g.coordinates[1], properties, color });
+    else if (g.type === 'MultiPoint') for (const c of g.coordinates) out.push({ lon: c[0], lat: c[1], properties, color });
+    else if (g.type === 'GeometryCollection') for (const child of g.geometries || []) walk(child, properties, color);
   };
   for (const item of items) {
-    for (const f of toFeatures(item.data)) walk(f.geometry, f.properties || {});
+    for (const f of toFeatures(item.data)) {
+      const properties = f.properties || {};
+      walk(f.geometry, properties, pointColor(properties, item.color));
+    }
   }
   return out.filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat));
 }
@@ -88,12 +89,6 @@ function drawGeometry(ctx, g, kind, style, project, scale) {
   if (!g) return;
   const c = g.coordinates;
   switch (g.type) {
-    case 'Point':
-      if (kind === 'point') drawPoint(ctx, c, style, project, scale);
-      break;
-    case 'MultiPoint':
-      if (kind === 'point') for (const p of c) drawPoint(ctx, p, style, project, scale);
-      break;
     case 'LineString':
       if (kind === 'line') drawLines(ctx, [c], style, project, scale);
       break;
@@ -143,15 +138,4 @@ function drawPolygon(ctx, rings, style, project, scale) {
   ctx.lineWidth = style.weight * scale;
   ctx.stroke();
   ctx.globalAlpha = 1;
-}
-
-function drawPoint(ctx, coord, style, project, scale) {
-  const [x, y] = project(coord);
-  ctx.beginPath();
-  ctx.arc(x, y, POINT_RADIUS * scale, 0, Math.PI * 2);
-  ctx.fillStyle = style.fillColor;
-  ctx.fill();
-  ctx.lineWidth = style.weight * scale;
-  ctx.strokeStyle = style.color;
-  ctx.stroke();
 }

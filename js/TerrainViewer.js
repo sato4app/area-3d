@@ -11,6 +11,41 @@ const BOTTOM_COLOR = 0x5e4a35;
 // 壁面の標高目盛りの間隔の候補(m)。基本は10mごと、詰まりすぎるときは広げる
 const ELEV_STEPS = [10, 20, 50, 100, 200, 500, 1000, 2000];
 
+// GeoJSON の点の丸印：画面上で一定の大きさ（2D地図の丸印と同じくらい）。「3Dの点・線の大きさ」の倍率を掛ける
+const MARKER_RADIUS_PX = 7; // 半径（白い縁を含む。CSS の px）
+const MARKER_RIM_PX = 2;    // 白い縁の太さ
+
+// 丸印の頂点シェーダー：地形に隠れている点は画面の外へ出して描かない
+const MARKER_VERT = `
+attribute vec3 markerColor;
+attribute float markerVisible;
+uniform float uDiameter;
+varying vec3 vColor;
+void main() {
+  vColor = markerColor;
+  if (markerVisible < 0.5) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = uDiameter;
+}`;
+
+// 丸印の色付け：縁は白、内側は点の色。境目は1pxでなめらかにする（大きさの単位は描画の実ピクセル）
+const MARKER_FRAG = `
+uniform float uDiameter;
+uniform float uRim;
+varying vec3 vColor;
+void main() {
+  float r = uDiameter * 0.5;
+  float d = length(gl_PointCoord - 0.5) * uDiameter;
+  float alpha = 1.0 - smoothstep(r - 1.0, r, d);
+  if (alpha <= 0.0) discard;
+  float inner = 1.0 - smoothstep(r - uRim - 1.0, r - uRim, d);
+  gl_FragColor = vec4(mix(vec3(1.0), vColor, inner), alpha);
+}`;
+
 export class TerrainViewer {
   constructor(container) {
     this.container = container;
@@ -20,6 +55,9 @@ export class TerrainViewer {
     this.overlay = null;
     this.overlayOpacity = 0.5;
     this.geojsonLayer = null;
+    this.markers = null;     // GeoJSON の点の丸印（画面上で一定の大きさ）
+    this.markerScale = 1;    // 丸印の大きさの倍率
+    this._markerKey = '';    // 丸印の隠れ判定をしたときの視点など（変わっていなければやり直さない）
     this.exaggeration = 1;
     this.onHover = null;
     this.onHeadingChange = null; // 画面の上が向いている方位角(度。北=0、東=90)を描画のたびに通知
@@ -38,6 +76,9 @@ export class TerrainViewer {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     this.renderer.setPixelRatio(pixelRatio());
     container.appendChild(this.renderer.domElement);
+    // 丸印の大きさの上限（端末の GPU が描ける点の大きさ。実ピクセル）
+    const gl = this.renderer.getContext();
+    this._maxPointSize = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)?.[1] || 64;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(45, 1, 1, 100000);
@@ -83,6 +124,7 @@ export class TerrainViewer {
       // 慣性（ダンピング）で動いている間は、update() が 'change' を出して次のフレームを予約する
       // 動きが止まれば予約されず、描画も止まる
       this.controls.update();
+      this._updateMarkers();
       this.renderer.render(this.scene, this.camera);
       this.onHeadingChange?.(this.heading());
       this.onRender?.();
@@ -91,7 +133,6 @@ export class TerrainViewer {
 
   /**
    * 緯度経度の地表の位置（3D空間の座標。高さ強調を含む）。領域の外なら null
-   * 地表の頂点は緯度・経度に対して等間隔に並んでいるので、標高の格子から双線形補間で求める（重い判定は使わない）
    */
   surfacePoint(lat, lon) {
     const t = this.terrain;
@@ -100,18 +141,164 @@ export class TerrainViewer {
     const u = (lon - west) / (east - west);
     const v = (north - lat) / (north - south);
     if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) return null;
+    const x = -t.width / 2 + u * t.width;
+    const z = -t.height / 2 + v * t.height;
+    return new THREE.Vector3(x, (this._elevAt(x, z) - this.baseH) * this.exaggeration, z);
+  }
+
+  /**
+   * 3D空間の水平位置 (x, z) の標高(m)。領域の外なら null
+   * 地表の頂点は緯度・経度に対して等間隔に並んでいるので、標高の格子から双線形補間で求める（重い判定は使わない）
+   */
+  _elevAt(x, z) {
+    const t = this.terrain;
+    const fx = (x / t.width + 0.5) * t.segX;
+    const fy = (z / t.height + 0.5) * t.segY;
+    const EPS = 1e-6; // 端ちょうどの点が計算の誤差で外に出ないように
+    if (!(fx >= -EPS && fx <= t.segX + EPS && fy >= -EPS && fy <= t.segY + EPS)) return null;
     const nx = t.segX + 1;
-    const fx = u * t.segX;
-    const fy = v * t.segY;
-    const i = Math.min(Math.floor(fx), t.segX - 1);
-    const j = Math.min(Math.floor(fy), t.segY - 1);
-    const dx = fx - i;
-    const dy = fy - j;
-    const h = (a, b) => t.heights[b * nx + a];
-    const elev =
-      h(i, j) * (1 - dx) * (1 - dy) + h(i + 1, j) * dx * (1 - dy) +
-      h(i, j + 1) * (1 - dx) * dy + h(i + 1, j + 1) * dx * dy;
-    return new THREE.Vector3(-t.width / 2 + u * t.width, (elev - this.baseH) * this.exaggeration, -t.height / 2 + v * t.height);
+    const i = Math.min(Math.max(Math.floor(fx), 0), t.segX - 1);
+    const j = Math.min(Math.max(Math.floor(fy), 0), t.segY - 1);
+    const dx = Math.min(Math.max(fx - i, 0), 1);
+    const dy = Math.min(Math.max(fy - j, 0), 1);
+    const h = t.heights;
+    const k = j * nx + i;
+    return (
+      h[k] * (1 - dx) * (1 - dy) + h[k + 1] * dx * (1 - dy) +
+      h[k + nx] * (1 - dx) * dy + h[k + nx + 1] * dx * dy
+    );
+  }
+
+  /**
+   * GeoJSON の点を、画面上で一定の大きさの丸印（白い縁付き）で表示する（空の配列で消す）
+   * 地表の画像に描くと拡大したときに大きくなりすぎるため、地表とは別に点として描く
+   * 地形の陰に隠れた点は描かない（描画のたびに、点からの視線が地形に遮られるかを調べる）
+   * 地形を作り直したら呼び直す
+   * @param {{lat:number, lon:number, color:string}[]} points
+   */
+  setMarkers(points) {
+    this._disposeMarkers();
+    if (!this.group) return;
+    const pos = [];
+    const colors = [];
+    const c = new THREE.Color();
+    const rgb = { r: 0, g: 0, b: 0 };
+    for (const p of points) {
+      const s = this.surfacePoint(p.lat, p.lon);
+      if (!s) continue; // 領域の外
+      pos.push(s.x, s.y / this.exaggeration, s.z); // 高さ強調は地形のグループの拡大で掛かる
+      // 2D地図と同じ色をそのまま画面に出す（シェーダーで色空間の変換をしないので sRGB の値を渡す）
+      c.setStyle(p.color).getRGB(rgb, THREE.SRGBColorSpace);
+      colors.push(rgb.r, rgb.g, rgb.b);
+    }
+    if (pos.length === 0) return this.requestRender();
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geom.setAttribute('markerColor', new THREE.Float32BufferAttribute(colors, 3));
+    geom.setAttribute('markerVisible', new THREE.Float32BufferAttribute(new Float32Array(pos.length / 3), 1));
+    this.markers = new THREE.Points(
+      geom,
+      new THREE.ShaderMaterial({
+        uniforms: { uDiameter: { value: 1 }, uRim: { value: 1 } },
+        vertexShader: MARKER_VERT,
+        fragmentShader: MARKER_FRAG,
+        transparent: true,
+        // 地形との前後は自前で調べる（奥行きで比べると、丸印の下側が手前の地面に欠けるため）
+        depthTest: false,
+        depthWrite: false,
+      }),
+    );
+    this.markers.renderOrder = 4; // 地表・重ね地図・線・標高目盛りより後に描く
+    this.group.add(this.markers);
+    this._markerKey = ''; // 次の描画で隠れ判定をする
+    this.requestRender();
+  }
+
+  /** 丸印の大きさの倍率（線の太さは地表の画像を描き直す側で変える） */
+  setMarkerScale(scale) {
+    this.markerScale = scale;
+    this._markerKey = '';
+    this.requestRender();
+  }
+
+  /** 丸印の画面上の半径(px。白い縁を含む) */
+  markerRadiusPx() {
+    return MARKER_RADIUS_PX * this.markerScale;
+  }
+
+  /**
+   * 地表の位置（surfacePoint の値）がカメラから見えるか（間の地形に遮られていないか）
+   * @param {THREE.Vector3} p
+   */
+  canSee(p) {
+    return this._canSee(p.x, p.y, p.z);
+  }
+
+  /**
+   * 地表の点（3D空間の座標。高さ強調を含む）からカメラへの視線が地形に遮られないか
+   * 点からカメラへ向かって格子1マスほどずつ進み、地表が視線より高い所があれば隠れているとみなす
+   * ただし丸印の半径ほどまでの遮りは許す（小さな起伏で丸印が消えたり出たりしないように）
+   */
+  _canSee(x, y, z) {
+    const t = this.terrain;
+    if (!t) return false;
+    const cam = this.camera.position;
+    const exag = this.exaggeration;
+    const dx = cam.x - x;
+    const dy = cam.y - y;
+    const dz = cam.z - z;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 1e-6) return true; // 真上から見ている
+    const dist = Math.hypot(horiz, dy);
+    const top = (t.maxH - this.baseH) * exag; // 地形の一番高い所（これより上を通る視線は遮られない）
+    const cell = Math.min(t.width / t.segX, t.height / t.segY);
+    const step = Math.max(cell, Math.hypot(t.width, t.height) / 300); // 1点あたり多くても300歩ほど
+    const minTol = cell * 0.25 * exag; // 地表の三角形と双線形補間の差
+    // 丸印の見かけの大きさ（視線からの角度。ラジアン）。視線上の各所で、そこでの丸印の半径まで遮りを許す
+    const ang =
+      (this.markerRadiusPx() * 2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) /
+      (this.container.clientHeight || 1);
+    for (let d = step; d < horiz; d += step) {
+      const f = d / horiz;
+      const ry = y + dy * f;
+      if (ry >= top) return true;
+      const e = this._elevAt(x + dx * f, z + dz * f);
+      if (e === null) return true; // 領域の外に出た
+      const tol = Math.max(minTol, ang * dist * (1 - f));
+      if ((e - this.baseH) * exag > ry + tol) return false;
+    }
+    return true;
+  }
+
+  /** 描画の前に、丸印の大きさ（画面の密度に合わせる）と、地形に隠れているかを合わせる */
+  _updateMarkers() {
+    const m = this.markers;
+    if (!m) return;
+    const ratio = this.renderer.getPixelRatio();
+    const u = m.material.uniforms;
+    u.uDiameter.value = Math.min(2 * this.markerRadiusPx() * ratio, this._maxPointSize);
+    u.uRim.value = Math.max(1, MARKER_RIM_PX * this.markerScale) * ratio;
+
+    // 視点・高さ強調・大きさ・画面の高さが前回と同じなら、隠れ判定はやり直さない
+    const cam = this.camera.position;
+    const key = `${cam.x},${cam.y},${cam.z},${this.exaggeration},${this.markerScale},${this.container.clientHeight}`;
+    if (key === this._markerKey) return;
+    this._markerKey = key;
+    const pos = m.geometry.attributes.position.array;
+    const vis = m.geometry.attributes.markerVisible;
+    for (let k = 0; k < vis.count; k++) {
+      vis.array[k] = this._canSee(pos[k * 3], pos[k * 3 + 1] * this.exaggeration, pos[k * 3 + 2]) ? 1 : 0;
+    }
+    vis.needsUpdate = true;
+  }
+
+  _disposeMarkers() {
+    if (!this.markers) return;
+    this.markers.parent?.remove(this.markers);
+    this.markers.geometry.dispose();
+    this.markers.material.dispose();
+    this.markers = null;
   }
 
   /**
@@ -897,6 +1084,7 @@ export class TerrainViewer {
       this._elevRes = null;
     }
     this._wallEdges = null;
+    this._disposeMarkers(); // 地形の中に置いているので一緒に取り除く（作り直した後に setMarkers し直す）
     if (!this.group) return;
     this.scene.remove(this.group);
     this.group.traverse((obj) => {

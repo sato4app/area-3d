@@ -160,6 +160,11 @@
         </label>
         <p class="hint">ファイル名をクリックするとその範囲へ移動します。</p>
         <ul id="fileList" class="file-list"></ul>
+        <label class="field">
+          <span>3Dの点・線の大きさ <output id="markerScaleOut">1.0</output> 倍</span>
+          <input type="range" id="markerScale" min="0.3" max="2" step="0.1" value="1">
+        </label>
+        <p class="hint">点は拡大しても画面上で同じ大きさです。線は地表に描くため、拡大すると太く見えます。</p>
       </div>
     </aside>
 

@@ -160,7 +160,7 @@ export function featureStyle(feature, color) {
     return {
       color: '#fff',
       weight: 2,
-      fillColor: p._color || p['marker-color'] || color,
+      fillColor: pointColor(p, color),
       fillOpacity: 1,
     };
   }
@@ -172,6 +172,15 @@ export function featureStyle(feature, color) {
     fillColor: p._fillColor || p.fill || lineColor,
     fillOpacity: num(p._fillOpacity ?? p['fill-opacity'], 0.3),
   };
+}
+
+/**
+ * 点の丸印の色（2D地図・3Dで共通）：地理院地図の作図データの色 → simplestyle の色 → ファイルの色
+ * @param {object} properties 地物の properties
+ * @param {string} color ファイルの色
+ */
+export function pointColor(properties, color) {
+  return properties._color || properties['marker-color'] || color;
 }
 
 function num(v, fallback) {

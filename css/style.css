@@ -711,9 +711,9 @@ button.primary:hover { background: var(--accent-hover); }
 .marker-popup {
   position: absolute;
   z-index: 2;
-  /* 左上の点（left/top）がマーカーの位置。吹き出しの先端がそこに来るよう上へずらす。
-     translateZ(0) は iPhone の Safari で WebGL の下に隠れないように */
-  transform: translate(-50%, calc(-100% - 14px)) translateZ(0);
+  /* 左上の点（left/top）がマーカーの中心。吹き出しの先端（7px）が丸印の上端に来るよう上へずらす。
+     --marker-r は丸印の半径（JS で設定）。translateZ(0) は iPhone の Safari で WebGL の下に隠れないように */
+  transform: translate(-50%, calc(-100% - 7px - var(--marker-r, 7px))) translateZ(0);
   display: flex;
   align-items: center;
   gap: 4px;
