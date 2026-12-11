@@ -29,6 +29,7 @@ export class TerrainViewer {
     this.active = false; // 3Dビューが表示されているか（地図表示中は描画しない）
     this._frame = null;  // 予約済みの描画（requestAnimationFrame の ID）
     this.scaleBar = null; // 台座の4辺の外側に置く縮尺バー
+    this.cornerArrows = null; // 台座の4隅の外側に置く方位矢印
     this.elevScale = null; // 台座の4面の壁に描く標高目盛り
     this._wallEdges = null; // 4面の壁の上端の形（標高目盛りの位置決めに使う）
     this._elevRes = null;  // 標高目盛りの素材・文字画像（地形を作り直すまで使い回す）
@@ -231,6 +232,9 @@ export class TerrainViewer {
     // 縮尺バーは高さ強調の影響を受けないよう、地形とは別に置く（台座の底は高さ強調しても y=0 のまま）
     this.scaleBar = this._buildScaleBar(W, H);
     this.scene.add(this.scaleBar);
+    // 4隅の方位矢印も縮尺バーと同じく地形とは別に、台座の底の高さに置く
+    this.cornerArrows = this._buildCornerArrows(W, H);
+    this.scene.add(this.cornerArrows);
 
     // 壁面の標高目盛り：文字が高さ強調で縦に伸びないよう、これも地形とは別に置く
     this._wallEdges = this._collectWallEdges(heights, nx, ny);
@@ -626,6 +630,78 @@ export class TerrainViewer {
     return bar;
   }
 
+  /**
+   * 方位矢印：台座の4隅それぞれの外側から、その隅で接する2辺に沿って、台座の内側の方角を指す矢印を置く
+   * （南西の隅なら北と東、北東の隅なら南と西）
+   * 線は縮尺バーと同じ並び（壁から同じ距離・同じ太さ）で、隅で2本の矢印の根元が直角につながる
+   * 縮尺バーと同じく図形と一緒に回転・拡大縮小する
+   */
+  _buildCornerArrows(W, H) {
+    const size = Math.max(W, H);
+    const gap = size * 0.015;               // 台座の壁から線の内側の縁まで（縮尺バーと同じ）
+    const lineW = size * 0.005;             // 線の太さ（縮尺バーと同じ）
+    const off = gap + lineW / 2;            // 台座の壁から線の中心まで
+    const length = Math.min(W, H) * 0.12;   // 隅から矢印の先までの長さ（辺の中央の縮尺バーに届かない長さ）
+
+    const arrows = new THREE.Group();
+    // 隅の位置の符号：sx は西(-1)・東(+1)、sz は北(-1)・南(+1)（東が +x、北が -z）
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const x = sx * (W / 2 + off);
+        const z = sz * (H / 2 + off);
+        // [文字, 向き]：向きは矢印の向き（ローカル +x）を東(0)・北(π/2)・西(π)・南(-π/2)に回す角度
+        const dirs = [
+          sx < 0 ? ['東', 0] : ['西', Math.PI],            // 南北の辺に沿って東西を指す
+          sz > 0 ? ['北', Math.PI / 2] : ['南', -Math.PI / 2], // 東西の辺に沿って南北を指す
+        ];
+        for (const [text, rot] of dirs) {
+          const arrow = this._makeArrow(length, text, size);
+          arrow.position.set(x, 0, z);
+          arrow.rotation.y = rot;
+          arrows.add(arrow);
+        }
+      }
+    }
+    return arrows;
+  }
+
+  /**
+   * 1本分の方位矢印（ローカル座標：原点が隅、+x 方向へ長さ length の矢印、その先に方角の文字）
+   */
+  _makeArrow(length, text, size) {
+    const thick = size * 0.003;   // 厚み（上下方向。縮尺バーと同じ）
+    const lineW = size * 0.005;   // 軸の太さ（縮尺バーと同じ）
+    const headLen = size * 0.025; // 先端の三角形の長さ
+    const headW = size * 0.018;   // 先端の三角形の幅
+    // 縮尺バーと同じ陰影なしの素材。軸と先端、隅で重なるもう1本の矢印とも同じ色なのでチラつかない
+    const material = new THREE.MeshBasicMaterial({ color: 0x222222 });
+
+    const arrow = new THREE.Group();
+    // 軸：根元は線の太さの半分だけ隅より後ろへ伸ばし、隅で直角に交わるもう1本と隙間なくつなげる
+    // 先は三角形の途中まで伸ばして、継ぎ目ができないようにする
+    const start = -lineW / 2;
+    const end = length - headLen / 2;
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(end - start, thick, lineW), material);
+    shaft.position.set((start + end) / 2, thick / 2, 0);
+    arrow.add(shaft);
+
+    // 先端：三角形を厚み thick の板にする（押し出し方向 z を上向き y に回す）
+    const head = new THREE.Shape([
+      new THREE.Vector2(length - headLen, -headW / 2),
+      new THREE.Vector2(length, 0),
+      new THREE.Vector2(length - headLen, headW / 2),
+    ]);
+    const headGeom = new THREE.ExtrudeGeometry(head, { depth: thick, bevelEnabled: false }).rotateX(-Math.PI / 2);
+    arrow.add(new THREE.Mesh(headGeom, material));
+
+    // 矢印の先に方角の文字（常にカメラの方を向く。大きさは縮尺バーの文字と同じ）
+    const labelH = size * 0.035;
+    const label = this._makeLabel(text, 0, 0, labelH);
+    label.position.x = length + labelH * 0.3 + label.scale.x / 2;
+    arrow.add(label);
+    return arrow;
+  }
+
   /** 文字のスプライト（白い縁取り付きの黒文字） */
   _makeLabel(text, x, z, height) {
     const canvas = makeTextCanvas(text);
@@ -733,18 +809,20 @@ export class TerrainViewer {
   }
 
   _disposeTerrain() {
-    if (this.scaleBar) {
-      this.scene.remove(this.scaleBar);
-      this.scaleBar.traverse((obj) => {
+    // 縮尺バー・方位矢印：形状・素材・文字画像をすべて解放
+    for (const key of ['scaleBar', 'cornerArrows']) {
+      if (!this[key]) continue;
+      this.scene.remove(this[key]);
+      this[key].traverse((obj) => {
         if (!obj.isMesh && !obj.isSprite) return;
         if (obj.isMesh) obj.geometry.dispose(); // スプライトの形状は全スプライト共通なので解放しない
-        // 面ごとに素材を持つ形状（配列）にも対応
+        // 面ごとに素材を持つ形状（配列）にも対応。同じ素材を2回解放しても問題なし
         for (const m of Array.isArray(obj.material) ? obj.material : [obj.material]) {
           m.map?.dispose();
           m.dispose();
         }
       });
-      this.scaleBar = null;
+      this[key] = null;
     }
     this._disposeElevScale();
     if (this._elevRes) {
