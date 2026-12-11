@@ -4,6 +4,7 @@ import { DEFAULT_CENTER, DEFAULT_SIZE, SIZE_LIMIT, DEM1A_MAX_SIZE, MAP_LAYERS, G
 import { MapSelector } from './MapSelector.js';
 import { TerrainViewer } from './TerrainViewer.js';
 import { Compass } from './Compass.js';
+import { SideMoveButtons } from './SideMoveButtons.js';
 import { metersPerDegLat, metersPerDegLon } from './geo.js';
 import { buildTerrain } from './TerrainBuilder.js';
 import { GeoJsonLayers } from './GeoJsonLayers.js';
@@ -16,7 +17,7 @@ registerServiceWorker();
 
 const $ = (id) => document.getElementById(id);
 
-const PAN_RATIO = 0.2; // コンパスを1回押して動かす距離（領域の横・縦に対する割合）
+const PAN_RATIO = 0.2; // コンパス・辺の移動ボタンを1回押して動かす距離（領域の横・縦に対する割合）
 const DEG = Math.PI / 180;
 
 // ---------- レイアウト ----------
@@ -119,6 +120,8 @@ viewer.onHover = (h) => {
 // 押すと、押した位置の方向（画面上の向き）へ中心点を移動する
 const compass = new Compass($('compass'), (angle) => moveCenter(angle));
 viewer.onHeadingChange = (deg) => compass.setHeading(deg);
+// 台座の4辺の外側の移動ボタン：押した辺の方角（北・東・南・西）へ中心点を移動する
+const sideMove = new SideMoveButtons($('sideMove'), viewer, (az) => moveCenterToward(az));
 
 // ---------- 入力値 ----------
 function readCenter() {
@@ -197,9 +200,17 @@ els.overlayOpacity.addEventListener('input', () => {
 // 東西方向は横幅の20%、南北方向は縦幅の20%を基準に、斜めはその楕円上の距離で動かす
 /** @param {number} screenAngle 画面上の向き（度。上=0、右=90） */
 function moveCenter(screenAngle) {
+  moveCenterToward(viewer.heading() + screenAngle);
+}
+
+/**
+ * 中心点の移動（コンパス・辺の移動ボタン共通）：地図上の方位角の向きへ領域の20%ずらして3Dを作り直す
+ * @param {number} azimuth 地図上の方位角（度。北=0、東=90）
+ */
+function moveCenterToward(azimuth) {
   const t = viewer.terrain;
   if (!t || building) return;
-  const az = DEG * (viewer.heading() + screenAngle); // 地図上の方位角（北=0、東=90）
+  const az = DEG * azimuth;
   const dLat = (Math.cos(az) * t.height * PAN_RATIO) / metersPerDegLat();
   const dLon = (Math.sin(az) * t.width * PAN_RATIO) / metersPerDegLon(t.center.lat);
   const c = { lat: t.center.lat + dLat, lon: t.center.lon + dLon };
@@ -350,6 +361,7 @@ async function build(opts = {}) {
 
   building = true;
   compass.setBusy(true);
+  sideMove.setBusy(true);
   els.locate3d.disabled = true;
   els.sizeSlider.disabled = true;
   els.buildBtn.disabled = true;
@@ -373,6 +385,7 @@ async function build(opts = {}) {
     await nextFrame();
     viewer.setTerrain(terrain, { keepView: opts.keepView });
     compass.setVisible(true);
+    sideMove.setVisible(true);
     els.locate3d.classList.remove('hidden');
     els.sizeBar.classList.remove('hidden');
     update3dGeoJson();
@@ -385,6 +398,7 @@ async function build(opts = {}) {
     hideProgress();
     building = false;
     compass.setBusy(false);
+    sideMove.setBusy(false);
     els.locate3d.disabled = false;
     els.sizeSlider.disabled = false;
     syncSizeSlider(); // 失敗したときは表示中の3Dの大きさに戻す
@@ -504,8 +518,11 @@ viewer.onTap = (x, y) => {
   if (p) showMarkerPopup(p);
   else hideMarkerPopup();
 };
-// 視点を動かしても、ポップアップがマーカーに付いて動くように
-viewer.onRender = () => positionMarkerPopup();
+// 視点を動かしても、ポップアップがマーカーに、移動ボタンが台座の辺に付いて動くように
+viewer.onRender = () => {
+  positionMarkerPopup();
+  sideMove.update();
+};
 els.markerPopupClose.addEventListener('click', hideMarkerPopup);
 
 /** タップ位置に一番近いマーカー（無ければ null） */

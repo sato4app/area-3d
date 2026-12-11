@@ -30,6 +30,7 @@ export class TerrainViewer {
     this._frame = null;  // 予約済みの描画（requestAnimationFrame の ID）
     this.scaleBar = null; // 台座の4辺の外側に置く縮尺バー
     this.cornerArrows = null; // 台座の4隅の外側に置く方位矢印
+    this._sideLabel = null; // 縮尺バーの文字の位置・大きさ（辺の外側に置くボタンの位置決めに使う）
     this.elevScale = null; // 台座の4面の壁に描く標高目盛り
     this._wallEdges = null; // 4面の壁の上端の形（標高目盛りの位置決めに使う）
     this._elevRes = null;  // 標高目盛りの素材・文字画像（地形を作り直すまで使い回す）
@@ -124,6 +125,62 @@ export class TerrainViewer {
       y: ((1 - v.y) / 2) * this.container.clientHeight,
       visible: v.z > -1 && v.z < 1,
     };
+  }
+
+  /**
+   * 台座の4辺（北・東・南・西の順）の外側に置くボタンの位置決め用の値（画面内の px）
+   * x, y：辺の中央の縮尺バーの文字の中心
+   * ux, uy：画面上で台座の外へ向かう向き（長さ1）
+   * reach：文字の中心から、その向きに「文字の端」と「辺の中央付近の壁の上端（地表の縁）」の遠い方までの長さ
+   *   （この先に置けば文字とも図形とも重ならない。上から見下ろすと地表の縁が底の文字より外に見えるため）
+   * visible：カメラの前にあるか
+   * 地形が無ければ空の配列。描画した後（onRender）に呼ぶ（カメラの位置が最新になっている）
+   */
+  sideAnchors() {
+    const t = this.terrain;
+    if (!t || !this._sideLabel) return [];
+    const { dist, w, h } = this._sideLabel;
+    const camUp = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    const center = this.toScreen(new THREE.Vector3(0, 0, 0));
+    // 辺の中央の3割（縮尺バーのある辺りで、ボタンを置く所）の壁の上端の最高標高
+    const { segX, segY, heights } = t;
+    const nxv = segX + 1;
+    const topNear = (n, at) => {
+      let m = -Infinity;
+      for (let k = Math.floor(n * 0.35); k <= Math.ceil(n * 0.65); k++) m = Math.max(m, heights[at(k)]);
+      return m;
+    };
+    // [外向きの x, z, 中心から壁までの距離, 辺の中央付近の壁の上端の標高]（東が +x、北が -z）
+    const sides = [
+      [0, -1, t.height / 2, topNear(segX, (i) => i)],                // 北
+      [1, 0, t.width / 2, topNear(segY, (j) => j * nxv + segX)],     // 東
+      [0, 1, t.height / 2, topNear(segX, (i) => segY * nxv + i)],    // 南
+      [-1, 0, t.width / 2, topNear(segY, (j) => j * nxv)],           // 西
+    ];
+    return sides.map(([nx, nz, half, topElev]) => {
+      const wall = this.toScreen(new THREE.Vector3(nx * half, 0, nz * half));
+      const pos = new THREE.Vector3(nx * (half + dist), 0, nz * (half + dist));
+      const label = this.toScreen(pos);
+      // 画面上の外向きは「壁 → 文字」。真横から見て2点が重なるときは「台座の中心 → 文字」
+      let ux = label.x - wall.x;
+      let uy = label.y - wall.y;
+      if (Math.hypot(ux, uy) < 0.5) {
+        ux = label.x - center.x;
+        uy = label.y - center.y;
+      }
+      const len = Math.hypot(ux, uy) || 1;
+      ux /= len;
+      uy /= len;
+      // 文字はカメラの方を向いた長方形（画面の縦横に沿う）。画面上の高さを測り、幅は縦横比で求める
+      const top = this.toScreen(pos.addScaledVector(camUp, h));
+      const hPx = Math.hypot(top.x - label.x, top.y - label.y);
+      const labelReach = (Math.abs(ux) * hPx * (w / h) + Math.abs(uy) * hPx) / 2;
+      // 辺の中央の壁の上端が、文字の中心から外向きにどれだけ先に見えるか（内側に見えるときは負）
+      const rim = this.toScreen(new THREE.Vector3(nx * half, (topElev - this.baseH) * this.exaggeration, nz * half));
+      const rimReach = (rim.x - label.x) * ux + (rim.y - label.y) * uy;
+      const reach = Math.max(labelReach, rimReach);
+      return { x: label.x, y: label.y, ux, uy, reach, visible: label.visible && wall.visible };
+    });
   }
 
   /**
@@ -601,6 +658,9 @@ export class TerrainViewer {
       bar.rotation.y = rot;
       bars.add(bar);
     }
+    // 辺の外側に置くボタンの位置決め用：壁から文字の中心までの距離と、文字の幅・高さ（4辺とも同じ）
+    const label = bars.children[0].children.find((obj) => obj.isSprite);
+    this._sideLabel = { dist: gap + label.position.z, w: label.scale.x, h: label.scale.y };
     return bars;
   }
 
@@ -824,6 +884,7 @@ export class TerrainViewer {
       });
       this[key] = null;
     }
+    this._sideLabel = null;
     this._disposeElevScale();
     if (this._elevRes) {
       this._elevRes.tickMaterial.dispose();

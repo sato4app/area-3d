@@ -670,6 +670,43 @@ button.primary:hover { background: var(--accent-hover); }
 .locate-3d.hidden { display: none; }
 .locate-3d svg { width: 22px; height: 22px; }
 
+/* 台座の4辺の外側の移動ボタン（位置と矢印の向きは描画のたびに JS で合わせる）
+   入れ物は3Dビュー全体に重ね、ボタン以外は下の3Dの操作を妨げない。
+   コンパスなどより前に置いているので、重なったときはコンパスなどが手前になる */
+.side-move-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  transform: translateZ(0); /* iPhone の Safari で WebGL の下に隠れないように */
+  pointer-events: none;
+  overflow: hidden;
+}
+
+/* 左上の点（left/top）がボタンの中心。大きさは SideMoveButtons.js の RADIUS と合わせる */
+.side-move {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid #8a8f84;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--accent);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  pointer-events: auto;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.side-move:hover:not(:disabled) { background: #fff; }
+.side-move:disabled { opacity: 0.6; cursor: progress; }
+.side-move.hidden { display: none; }
+.side-move svg { width: 20px; height: 20px; }
+
 /* 3Dでタップしたマーカーの名称（マーカーの真上に吹き出しで表示。位置は描画のたびに JS で合わせる） */
 .marker-popup {
   position: absolute;
